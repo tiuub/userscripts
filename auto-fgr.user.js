@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Auto-FGR bahn.de
-// @namespace    https://github.com/tiuub/auto-fgr
+// @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
 // @version      0.2.2
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
