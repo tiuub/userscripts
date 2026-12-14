@@ -26,51 +26,58 @@
                 const heading = document.createElement("h2");
                 heading.textContent = config ? `${title}: Konfiguration` : `${title}: Tresor entsperren`;
                 box.appendChild(heading);
+                const form = document.createElement("form");
+                form.autocomplete = "on";
+                box.appendChild(form);
                 let editor;
                 if (config) {
                     const info = document.createElement("p");
                     info.textContent = "Konfiguration als JSON bearbeiten. Sie wird verschlüsselt im Userscript-Manager gespeichert.";
-                    box.appendChild(info);
+                    form.appendChild(info);
                     editor = document.createElement("textarea");
                     editor.value = JSON.stringify(config, null, 2);
                     editor.style.cssText = "width:100%;min-width:min(70vw, 500px);height:45vh;box-sizing:border-box";
-                    box.appendChild(editor);
+                    form.appendChild(editor);
                 }
-                function passwordInput(label, autocomplete) {
+                function passwordInput(label, autocomplete, name) {
                     const wrapper = document.createElement("label");
                     wrapper.textContent = label;
                     wrapper.style.cssText = "display:block;margin:10px 0";
                     const input = document.createElement("input");
                     input.type = "password";
                     input.autocomplete = autocomplete;
+                    input.name = name;
                     input.style.cssText = "display:block;width:100%;box-sizing:border-box";
                     wrapper.appendChild(input);
-                    box.appendChild(wrapper);
+                    form.appendChild(wrapper);
                     return input;
                 }
                 const password = needsPassword
-                    ? passwordInput("Tresor-Passwort", confirmPassword ? "new-password" : "current-password")
+                    ? passwordInput("Tresor-Passwort", confirmPassword ? "new-password" : "current-password", "password")
                     : null;
                 const confirmation = confirmPassword
-                    ? passwordInput("Passwort wiederholen", "new-password")
+                    ? passwordInput("Passwort wiederholen", "new-password", "passwordConfirmation")
                     : null;
                 const error = document.createElement("p");
                 error.style.color = "#a00";
-                box.appendChild(error);
+                form.appendChild(error);
                 const save = document.createElement("button");
+                save.type = "submit";
                 save.textContent = "OK";
                 const cancel = document.createElement("button");
+                cancel.type = "button";
                 cancel.textContent = "Abbrechen";
                 cancel.style.marginLeft = "10px";
-                box.appendChild(save);
-                box.appendChild(cancel);
+                form.appendChild(save);
+                form.appendChild(cancel);
                 overlay.appendChild(box);
                 document.documentElement.appendChild(overlay);
                 cancel.addEventListener("click", () => {
                     overlay.remove();
                     resolve(null);
                 });
-                save.addEventListener("click", () => {
+                form.addEventListener("submit", event => {
+                    event.preventDefault();
                     try {
                         if (needsPassword && !password.value) throw new Error("Bitte das Tresor-Passwort eingeben.");
                         if (confirmPassword && password.value.length < 12) {
