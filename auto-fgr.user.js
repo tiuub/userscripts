@@ -1,0 +1,404 @@
+// ==UserScript==
+// @name         Auto-FGR BahnCard 100
+// @namespace    https://github.com/tiuub/auto-fgr
+// @version      0.2.1
+// @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
+// @match        https://www.bahn.de/*
+// @match        https://int.bahn.de/*
+// @run-at       document-start
+// @inject-into  page
+// @sandbox      raw
+// @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @grant        GM_info
+// @grant        unsafeWindow
+// @connect      *
+// ==/UserScript==
+
+(() => {
+    "use strict";
+
+    // Diese Angaben in Tampermonkey ausfüllen. Keine Bahn-Zugangsdaten eintragen.
+    const config = {
+        geburtsdatum: "",
+        anrede: "",
+        vorname: "",
+        nachname: "",
+        email: "",
+        strasse: "",
+        plz: "",
+        ort: "",
+        land: "DEU",
+        kontoinhaber: "",
+        iban: "",
+        sheetLogging: {
+            url: "", // z.B. https://auto-fgr.example.de/sheets/claims
+            apiKey: "",
+        },
+        seasons: [
+            // { from: "2026-01-01", to: "2026-12-31", bahncard_nummer: "7081..." },
+        ],
+    };
+
+    const sharePath = "/web/api/angebote/verbindung/teilen";
+    const apiBase = `${location.origin}/web/api/`;
+    const pageWindow = unsafeWindow;
+    const originalFetch = pageWindow.fetch;
+    const xhrOpen = pageWindow.XMLHttpRequest.prototype.open;
+    const xhrSend = pageWindow.XMLHttpRequest.prototype.send;
+    const requests = new WeakMap();
+    const completed = new Set();
+    let active = false;
+
+    function isShare(url, method) {
+        try {
+            const parsed = new URL(url, document.baseURI);
+            return method.toUpperCase() === "POST"
+                && ["www.bahn.de", "int.bahn.de"].includes(parsed.hostname)
+                && parsed.protocol === "https:"
+                && parsed.pathname === sharePath;
+        } catch {
+            return false;
+        }
+    }
+
+    function report(error) {
+        console.error("[Auto-FGR]", error);
+        alert(`Auto-FGR: ${error.message}`);
+    }
+
+    async function request(path, options = {}) {
+        const response = await originalFetch.call(pageWindow, new URL(path, apiBase), {
+            credentials: "same-origin",
+            ...options,
+        });
+        if (!response.ok) {
+            throw new Error(`Bahn-Anfrage ${path} fehlgeschlagen (HTTP ${response.status}).`);
+        }
+        return response;
+    }
+
+    function token() {
+        let value;
+        try {
+            value = JSON.parse(sessionStorage.getItem("token"));
+        } catch {
+            throw new Error("Die Bahn-Anmeldung konnte nicht gelesen werden. Bitte erneut anmelden.");
+        }
+        if (!value || typeof value.accessToken !== "string" || !value.accessToken
+            || typeof value.expiresAtClientTimeS !== "number"
+            || value.expiresAtClientTimeS <= Date.now() / 1000 + 30) {
+            throw new Error("Kein gültiges Bahn-Token vorhanden. Bitte die Bahn-Seite neu laden und erneut anmelden.");
+        }
+        return value.accessToken;
+    }
+
+    function checkedConfig(departure) {
+        for (const key of ["geburtsdatum", "anrede", "vorname", "nachname", "email",
+            "strasse", "plz", "ort", "land", "kontoinhaber", "iban"]) {
+            if (typeof config[key] !== "string" || !config[key].trim()) {
+                throw new Error(`Bitte ${key} in der Userscript-Konfiguration ausfüllen.`);
+            }
+        }
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
+        }).formatToParts(new Date(departure));
+        const dateParts = Object.fromEntries(parts.map(part => [part.type, part.value]));
+        const day = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+        const matching = config.seasons.filter(s => s.from <= day && day <= s.to);
+        if (matching.length !== 1 || !/^\d+$/.test(matching[0].bahncard_nummer)
+            || !Number.isSafeInteger(Number(matching[0].bahncard_nummer))) {
+            throw new Error("Für den Reisetag muss genau eine Saison mit gültiger BahnCard-Nummer konfiguriert sein.");
+        }
+        return Number(matching[0].bahncard_nummer);
+    }
+
+    function berlinTime(value) {
+        if (typeof value !== "string") throw new Error("Geplante Reisezeit fehlt.");
+        if (/(?:Z|[+-]\d\d:\d\d)$/i.test(value)) {
+            const parsed = new Date(value);
+            if (Number.isNaN(parsed.getTime())) throw new Error("Ungültige Reisezeit.");
+            return parsed.toISOString();
+        }
+        const match = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)(?::(\d\d)(?:\.\d+)?)?$/.exec(value);
+        if (!match) throw new Error("Unbekanntes Format der geplanten Reisezeit.");
+        const target = match.slice(1).map(Number);
+        const wallTime = Date.UTC(target[0], target[1] - 1, target[2], target[3], target[4], target[5] || 0);
+        const formatter = new Intl.DateTimeFormat("en-GB", {
+            timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
+            hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
+        });
+        const matches = [1, 2].map(hours => new Date(wallTime - hours * 3600000)).filter(date => {
+            const parts = Object.fromEntries(formatter.formatToParts(date).map(part => [part.type, part.value]));
+            return [parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second]
+                .map(Number).every((part, index) => part === (target[index] || 0));
+        });
+        if (matches.length !== 1) {
+            throw new Error("Die Reisezeit ist ungültig oder wegen der Zeitumstellung nicht eindeutig.");
+        }
+        return matches[0].toISOString();
+    }
+
+    async function connection(shared) {
+        if (!shared || typeof shared.hinfahrtRecon !== "string" || !shared.hinfahrtRecon
+            || typeof shared.hinfahrtDatum !== "string") {
+            throw new Error("Die geteilte Verbindung enthält keine verwendbaren Recon-Daten.");
+        }
+        const response = await request("angebote/recon", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Accept: "application/json" },
+            body: JSON.stringify({
+                klasse: "KLASSE_2",
+                reisende: [{ typ: "ERWACHSENER", ermaessigungen: [{ art: "KEINE_ERMAESSIGUNG", klasse: "KLASSENLOS" }], anzahl: 1, alter: [] }],
+                anfrageZeitpunkt: shared.hinfahrtDatum.replace(/\+0[12]:00$/, ""),
+                ctxRecon: shared.hinfahrtRecon,
+                reservierungsKontingenteVorhanden: false,
+                nurFahrbareVerbindungen: false,
+                nurDeutschlandTicketVerbindungen: false,
+                deutschlandTicketVorhanden: false,
+                autonomeReservierungOnly: false,
+            }),
+        });
+        const data = await response.json();
+        const sections = data.verbindungen?.[0]?.verbindungsAbschnitte;
+        if (!Array.isArray(sections) || sections.length === 0) {
+            throw new Error("Bahn hat keine vollständige Verbindung zurückgegeben.");
+        }
+        const first = sections[0];
+        const last = sections[sections.length - 1];
+        if (!first.abfahrtsOrt || !last.ankunftsOrt) throw new Error("Start oder Ziel der Verbindung fehlt.");
+        const start = berlinTime(first.abfahrt?.sollzeit);
+        const end = berlinTime(last.ankunft?.sollzeit);
+        if (Date.parse(end) < Date.parse(start)) throw new Error("Ankunft liegt vor der Abfahrt.");
+        return {
+            start: first.abfahrtsOrt,
+            end: last.ankunftsOrt,
+            departure: start,
+            arrival: end,
+            stops: sections.flatMap(section => (section.halte || []).map(stop => stop.name)).filter(Boolean),
+        };
+    }
+
+    function claimFor(connectionData) {
+        const description = `${connectionData.start} → ${connectionData.end}\n`
+            + `${new Date(connectionData.departure).toLocaleString("de-DE", { timeZone: "Europe/Berlin" })} – `
+            + `${new Date(connectionData.arrival).toLocaleString("de-DE", { timeZone: "Europe/Berlin" })}`;
+        const choice = prompt(`${description}\n\nAntragsgrund: 1 = Verspätung, 2 = Nichtantritt, 3 = Abbruch`);
+        if (choice === null) return null;
+        const antrag = {
+            fahrtrichtung: "HINFAHRT",
+            startbahnhof: connectionData.start,
+            zielbahnhof: connectionData.end,
+            abfahrtszeitGeplant: connectionData.departure,
+            ankunftszeitGeplant: connectionData.arrival,
+            verspaetungUeberEineStunde: false,
+            rueckfahrtUngenutzt: true,
+            hasVerkehrsmittelNebenbelege: false,
+            hasWeitereNebenbelege: false,
+            hasHotelNebenbelege: false,
+        };
+        if (choice.trim() === "1") {
+            const input = prompt("Verspätung bei der Ankunft in ganzen Minuten:");
+            if (input === null) return null;
+            if (!/^\d+$/.test(input.trim()) || !Number.isSafeInteger(Number(input))
+                || Number(input) > 10080) throw new Error("Bitte eine Verspätung von 0 bis 10080 Minuten eingeben.");
+            const minutes = Number(input);
+            antrag.antragsTyp = "antragstyp-verspaetung";
+            antrag.ankunftszeitIst = new Date(Date.parse(connectionData.arrival) + minutes * 60000).toISOString();
+            antrag.verspaetungUeberEineStunde = minutes >= 60;
+        } else if (choice.trim() === "2") {
+            antrag.antragsTyp = "antragstyp-nicht-angetreten";
+        } else if (choice.trim() === "3") {
+            const stops = [...new Set([connectionData.start, ...connectionData.stops, connectionData.end])];
+            const input = prompt(`Abbruchbahnhof auswählen:\n${stops.map((stop, i) => `${i + 1}: ${stop}`).join("\n")}`);
+            if (input === null) return null;
+            if (!/^\d+$/.test(input.trim()) || Number(input) < 1 || Number(input) > stops.length) {
+                throw new Error("Ungültiger Abbruchbahnhof.");
+            }
+            antrag.antragsTyp = "antragstyp-abgebrochen";
+            antrag.abbruchbahnhof = stops[Number(input) - 1];
+        } else {
+            throw new Error("Ungültiger Antragsgrund. Bitte 1, 2 oder 3 eingeben.");
+        }
+        return antrag;
+    }
+
+    async function logToSheet(ids, departure) {
+        if (!config.sheetLogging?.url) return "Sheets-Protokollierung deaktiviert.";
+        const url = new URL(config.sheetLogging.url);
+        if (url.protocol !== "https:" || url.username || url.password) {
+            throw new Error("Für den Sheets-Endpunkt bitte eine HTTPS-URL ohne Zugangsdaten verwenden.");
+        }
+        const version = /^(\d+)\.(\d+)(?:\.|$)/.exec(GM_info.version || "");
+        if (GM_info.scriptHandler !== "Tampermonkey" || !version
+            || Number(version[1]) < 5 || (Number(version[1]) === 5 && Number(version[2]) < 4)) {
+            throw new Error("Für Sheets wird Tampermonkey ab Version 5.4 benötigt (Weiterleitungsschutz).");
+        }
+        for (const id of ids) {
+            const response = await new Promise((resolve, reject) => {
+                let request;
+                const timer = setTimeout(() => {
+                    reject(new Error("Sheets-Zeitüberschreitung nach 20 Sekunden."));
+                    request.abort();
+                }, 20000);
+                const finish = callback => value => {
+                    clearTimeout(timer);
+                    callback(value);
+                };
+                try {
+                    request = GM_xmlhttpRequest({
+                        method: "POST",
+                        url: url.href,
+                        anonymous: true,
+                        redirect: "error",
+                        headers: {
+                            "Content-Type": "application/json",
+                            ...(config.sheetLogging.apiKey ? { "X-API-Key": config.sheetLogging.apiKey } : {}),
+                        },
+                        data: JSON.stringify({ antrag_id: id, abfahrtszeitGeplant: departure }),
+                        onload: finish(resolve),
+                        onerror: finish(() => reject(new Error("Sheets-Netzwerkfehler oder Weiterleitung blockiert."))),
+                        ontimeout: finish(() => reject(new Error("Sheets-Zeitüberschreitung."))),
+                        onabort: finish(() => reject(new Error("Sheets-Anfrage abgebrochen."))),
+                    });
+                } catch (error) {
+                    clearTimeout(timer);
+                    reject(error);
+                }
+            });
+            if (response.status < 200 || response.status >= 300) {
+                throw new Error(`Sheets-Endpunkt meldet HTTP ${response.status}.`);
+            }
+            const result = JSON.parse(response.responseText);
+            if (!result || !["ok", "duplicate"].includes(result.status)) {
+                throw new Error("Der Sheets-Endpunkt hat das Schreiben nicht bestätigt.");
+            }
+        }
+        return "Im Google Sheet protokolliert.";
+    }
+
+    GM_registerMenuCommand("Sheets-Testeintrag schreiben", async () => {
+        if (!config.sheetLogging?.url) {
+            report(new Error("Bitte zuerst die Sheets-URL konfigurieren."));
+            return;
+        }
+        const input = prompt("Sheets-Test: Es wird ein echter Testeintrag geschrieben.\n"
+            + "Datum für die Ziel-Saison eingeben (JJJJ-MM-TT), oder abbrechen:");
+        if (input === null) return;
+        const date = input.trim();
+        const departure = new Date(`${date}T12:00:00Z`);
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(departure.getTime())
+            || departure.toISOString().slice(0, 10) !== date) {
+            report(new Error("Bitte ein gültiges Datum im Format JJJJ-MM-TT eingeben."));
+            return;
+        }
+        const id = `TEST-${crypto.randomUUID()}`;
+        try {
+            await logToSheet([id], departure.toISOString());
+            alert(`Auto-FGR: Sheets-Testeintrag geschrieben.\nID: ${id}\nDer Eintrag kann im Sheet gelöscht werden.`);
+        } catch (error) {
+            console.error("[Auto-FGR] Sheets-Test fehlgeschlagen:", error);
+            alert(`Auto-FGR: Sheets-Test nicht bestätigt: ${error.message}\n`
+                + `Bitte im Sheet nach ${id} suchen; der Eintrag könnte trotzdem angelegt worden sein.`);
+        }
+    });
+
+    async function processShare(body) {
+        if (active) throw new Error("Ein Antrag wird bereits bearbeitet.");
+        active = true;
+        try {
+            const shared = JSON.parse(body);
+            if (completed.has(shared.hinfahrtRecon)) {
+                throw new Error("Für diese Verbindung wurde in diesem Tab bereits ein Antrag abgeschickt.");
+            }
+            const details = await connection(shared);
+            const number = checkedConfig(details.departure);
+            const claim = claimFor(details);
+            if (!claim) return;
+            const authorization = `Bearer ${token()}`;
+            const headers = {
+                Authorization: authorization,
+                Accept: "application/json",
+                "Content-Type": "application/x.db.vendo.web.streamable+json; charset=utf-8",
+            };
+            const create = await request("buchung/fahrgastrechte/bc100", { method: "POST", headers });
+            const id = (await create.text()).trim().replace(/^"|"$/g, "");
+            if (!id) throw new Error("Bahn hat keine Einreichungs-ID zurückgegeben.");
+            const payload = {
+                einreichungId: id,
+                fahrtberechtigung: { bahncard: { nummer: number, geburtsdatum: config.geburtsdatum } },
+                antraege: [claim],
+                antragsteller: Object.fromEntries(["anrede", "nachname", "vorname", "email", "strasse", "land", "ort", "plz"].map(k => [k, config[k]])),
+                entschaedigung: { entschaedigungsart: "ueberweisung", bankverbindung: { inhaber: config.kontoinhaber, iban: config.iban } },
+                bestaetigungEmail: true,
+                kundenbefragung: false,
+                nebenbelegInhalte: [],
+            };
+            // A network failure after PUT may still mean the claim was accepted.
+            completed.add(shared.hinfahrtRecon);
+            let response;
+            try {
+                response = await request("buchung/fahrgastrechte/einreichung", {
+                    method: "PUT", headers, body: JSON.stringify(payload),
+                });
+            } catch (error) {
+                throw new Error(`Einreichung nicht bestätigt: ${error.message} Bitte zuerst im Bahn-Konto prüfen, bevor du erneut einreichst.`);
+            }
+            let result;
+            try {
+                result = await response.json();
+            } catch {
+                throw new Error("Bahn hat eine unlesbare Antwort gesendet. Bitte im Bahn-Konto prüfen, bevor du erneut einreichst.");
+            }
+            if (!Array.isArray(result.validAntragIds) || !result.validAntragIds.length) {
+                throw new Error("Bahn hat keine Antrags-ID bestätigt. Bitte im Bahn-Konto prüfen, bevor du erneut einreichst.");
+            }
+            const confirmation = `Auto-FGR: Eingereicht. Antrags-ID: ${result.validAntragIds.join(", ")}`;
+            try {
+                const sheetStatus = await logToSheet(result.validAntragIds, details.departure);
+                alert(`${confirmation}\n${sheetStatus}`);
+            } catch (error) {
+                console.error("[Auto-FGR] Sheets-Protokollierung fehlgeschlagen:", error);
+                alert(`${confirmation}\nSheets-Protokollierung fehlgeschlagen: ${error.message}`
+                    + "\nDer Bahn-Antrag ist eingereicht. Nicht erneut bei der Bahn einreichen; nur den Sheet-Eintrag nachtragen.");
+            }
+        } finally {
+            active = false;
+        }
+    }
+
+    function handleShare(body) {
+        Promise.resolve().then(() => processShare(body)).catch(report);
+    }
+
+    pageWindow.fetch = function (input, init) {
+        const method = init?.method || (input instanceof pageWindow.Request ? input.method : "GET");
+        const url = input instanceof pageWindow.Request ? input.url : input;
+        if (!isShare(url, method)) return originalFetch.apply(this, arguments);
+        const body = typeof init?.body === "string" ? Promise.resolve({ value: init.body })
+            : input instanceof pageWindow.Request
+                ? input.clone().text().then(value => ({ value }), error => ({ error }))
+                : Promise.resolve({ value: null });
+        const result = originalFetch.apply(this, arguments);
+        result.then(response => {
+            if (response.status === 201) body.then(result => {
+                if (result.error) report(result.error);
+                else handleShare(result.value);
+            }).catch(report);
+        }, () => {});
+        return result;
+    };
+
+    pageWindow.XMLHttpRequest.prototype.open = function (method, url) {
+        requests.set(this, isShare(url, method));
+        return xhrOpen.apply(this, arguments);
+    };
+    pageWindow.XMLHttpRequest.prototype.send = function (body) {
+        if (requests.get(this)) {
+            this.addEventListener("load", () => {
+                if (this.status === 201) handleShare(body);
+            }, { once: true });
+        }
+        return xhrSend.apply(this, arguments);
+    };
+})();
