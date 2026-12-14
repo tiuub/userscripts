@@ -11,6 +11,8 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_xmlhttpRequest
 // @grant        GM_info
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @grant        unsafeWindow
 // @connect      *
 // ==/UserScript==
@@ -19,7 +21,7 @@
     "use strict";
 
     // Diese Angaben in Tampermonkey ausfüllen. Keine Bahn-Zugangsdaten eintragen.
-    const config = {
+    const legacyConfig = {
         geburtsdatum: "",
         anrede: "",
         vorname: "",
@@ -36,7 +38,7 @@
             apiKey: "",
         },
         seasons: [
-            // { from: "2026-01-01", to: "2026-12-31", bahncard_nummer: "7081..." },
+            // { from: "2026-09-14", to: "2027-09-13", bahncard_nummer: "7081..." },
         ],
     };
 
@@ -48,7 +50,175 @@
     const xhrSend = pageWindow.XMLHttpRequest.prototype.send;
     const requests = new WeakMap();
     const completed = new Set();
+    const vaultName = "autoFgrEncryptedConfig";
+    const unlockDuration = 30 * 60 * 1000;
+    let cachedKey = null;
+    let cachedUntil = 0;
+    let keyTimer = null;
+    let unlocking = null;
+    let editingConfig = false;
     let active = false;
+
+    function configDialog(title, config, needsPassword, confirmPassword) {
+        return new Promise(resolve => {
+            const overlay = document.createElement("div");
+            overlay.style.cssText = "position:fixed;inset:0;z-index:2147483647;background:#000a;display:flex;align-items:center;justify-content:center";
+            const box = document.createElement("div");
+            box.style.cssText = "background:white;color:black;padding:20px;max-width:90vw;max-height:90vh;overflow:auto;font:16px sans-serif";
+            const heading = document.createElement("h2");
+            heading.textContent = title;
+            box.appendChild(heading);
+            let editor;
+            if (config) {
+                const info = document.createElement("p");
+                info.textContent = "Konfiguration als JSON bearbeiten. Keine Bahn-Zugangsdaten eingeben.";
+                box.appendChild(info);
+                editor = document.createElement("textarea");
+                editor.value = JSON.stringify(config, null, 2);
+                editor.style.cssText = "width:100%;min-width: min(70vw, 500px);height:45vh;box-sizing:border-box";
+                box.appendChild(editor);
+            }
+            function passwordInput(label) {
+                const wrapper = document.createElement("label");
+                wrapper.textContent = label;
+                wrapper.style.cssText = "display:block;margin:10px 0";
+                const input = document.createElement("input");
+                input.type = "password";
+                input.autocomplete = confirmPassword ? "new-password" : "current-password";
+                input.style.cssText = "display:block;width:100%;box-sizing:border-box";
+                wrapper.appendChild(input);
+                box.appendChild(wrapper);
+                return input;
+            }
+            const password = needsPassword ? passwordInput("Tresor-Passwort") : null;
+            const confirmation = confirmPassword ? passwordInput("Passwort wiederholen") : null;
+            const error = document.createElement("p");
+            error.style.color = "#a00";
+            box.appendChild(error);
+            const save = document.createElement("button");
+            save.textContent = "OK";
+            const cancel = document.createElement("button");
+            cancel.textContent = "Abbrechen";
+            cancel.style.marginLeft = "10px";
+            box.appendChild(save);
+            box.appendChild(cancel);
+            overlay.appendChild(box);
+            document.body.appendChild(overlay);
+            cancel.addEventListener("click", () => { overlay.remove(); resolve(null); });
+            save.addEventListener("click", () => {
+                try {
+                    if (needsPassword && !password.value) throw new Error("Bitte das Passwort eingeben.");
+                    if (confirmPassword && password.value.length < 12) {
+                        throw new Error("Bitte ein Passwort mit mindestens 12 Zeichen verwenden.");
+                    }
+                    if (confirmPassword && password.value !== confirmation.value) {
+                        throw new Error("Die Passwörter stimmen nicht überein.");
+                    }
+                    const value = editor ? JSON.parse(editor.value) : null;
+                    if (editor && (!value || Array.isArray(value) || typeof value !== "object"
+                        || !Array.isArray(value.seasons) || !value.sheetLogging
+                        || typeof value.sheetLogging !== "object" || Array.isArray(value.sheetLogging))) {
+                        throw new Error("Die Konfiguration benötigt seasons und sheetLogging.");
+                    }
+                    const result = { config: value, password: password?.value };
+                    overlay.remove();
+                    resolve(result);
+                } catch (reason) {
+                    error.textContent = reason.message;
+                }
+            });
+            (password || editor).focus();
+        });
+    }
+
+    async function deriveVaultKey(password, salt) {
+        const material = await crypto.subtle.importKey("raw", new TextEncoder().encode(password), "PBKDF2", false, ["deriveKey"]);
+        return crypto.subtle.deriveKey(
+            { name: "PBKDF2", hash: "SHA-256", salt, iterations: 600000 },
+            material, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"],
+        );
+    }
+
+    function rememberKey(key) {
+        clearTimeout(keyTimer);
+        cachedKey = key;
+        cachedUntil = Date.now() + unlockDuration;
+        keyTimer = setTimeout(() => { cachedKey = null; cachedUntil = 0; }, unlockDuration);
+    }
+
+    function readVault() {
+        const vault = GM_getValue(vaultName, null);
+        if (vault !== null && (!vault || vault.version !== 1 || !Array.isArray(vault.salt)
+            || vault.salt.length !== 16 || !Array.isArray(vault.iv) || vault.iv.length !== 12
+            || !Array.isArray(vault.data) || vault.data.length < 16
+            || ![...vault.salt, ...vault.iv, ...vault.data].every(n => Number.isInteger(n) && n >= 0 && n <= 255))) {
+            throw new Error("Der verschlüsselte Tresor ist beschädigt oder hat ein unbekanntes Format.");
+        }
+        return vault;
+    }
+
+    async function decryptConfig(vault, key) {
+        let plaintext;
+        try {
+            plaintext = await crypto.subtle.decrypt(
+                { name: "AES-GCM", iv: new Uint8Array(vault.iv) }, key, new Uint8Array(vault.data),
+            );
+        } catch {
+            throw new Error("Tresor konnte nicht entschlüsselt werden: Passwort falsch oder Daten beschädigt.");
+        }
+        return JSON.parse(new TextDecoder().decode(plaintext));
+    }
+
+    async function getConfig() {
+        const vault = readVault();
+        if (!vault) return legacyConfig;
+        if (cachedKey && Date.now() < cachedUntil) {
+            return decryptConfig(vault, cachedKey);
+        }
+        cachedKey = null;
+        if (!unlocking) {
+            unlocking = (async () => {
+                const input = await configDialog("Auto-FGR Tresor entsperren", null, true, false);
+                if (!input) return null;
+                const key = await deriveVaultKey(input.password, new Uint8Array(vault.salt));
+                const config = await decryptConfig(vault, key);
+                rememberKey(key);
+                return config;
+            })().finally(() => { unlocking = null; });
+        }
+        return unlocking;
+    }
+
+    GM_registerMenuCommand("Konfiguration verschlüsselt speichern", async () => {
+        if (editingConfig) return;
+        editingConfig = true;
+        try {
+            const vault = readVault();
+            const config = await getConfig();
+            if (!config) return;
+            const input = await configDialog("Auto-FGR Konfiguration", config, !vault, !vault);
+            if (!input) return;
+            const salt = vault ? new Uint8Array(vault.salt) : crypto.getRandomValues(new Uint8Array(16));
+            const key = vault ? cachedKey : await deriveVaultKey(input.password, salt);
+            if (!key || (vault && Date.now() >= cachedUntil)) {
+                throw new Error("Der Tresor wurde gesperrt. Bitte erneut versuchen.");
+            }
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const data = await crypto.subtle.encrypt(
+                { name: "AES-GCM", iv }, key, new TextEncoder().encode(JSON.stringify(input.config)),
+            );
+            if (JSON.stringify(readVault()) !== JSON.stringify(vault)) {
+                throw new Error("Der Tresor wurde in einem anderen Tab geändert. Bitte erneut versuchen.");
+            }
+            GM_setValue(vaultName, { version: 1, salt: Array.from(salt), iv: Array.from(iv), data: Array.from(new Uint8Array(data)) });
+            if (!vault) rememberKey(key);
+            alert("Auto-FGR: Konfiguration verschlüsselt gespeichert. Entferne ggf. alte Klartextdaten aus dem Script.");
+        } catch (error) {
+            report(error);
+        } finally {
+            editingConfig = false;
+        }
+    });
 
     function isShare(url, method) {
         try {
@@ -93,7 +263,7 @@
         return value.accessToken;
     }
 
-    function checkedConfig(departure) {
+    function checkedConfig(departure, config) {
         for (const key of ["geburtsdatum", "anrede", "vorname", "nachname", "email",
             "strasse", "plz", "ort", "land", "kontoinhaber", "iban"]) {
             if (typeof config[key] !== "string" || !config[key].trim()) {
@@ -179,11 +349,12 @@
         };
     }
 
-    function claimFor(connectionData) {
+    function claimFor(connectionData, config) {
         const description = `${connectionData.start} → ${connectionData.end}\n`
             + `${new Date(connectionData.departure).toLocaleString("de-DE", { timeZone: "Europe/Berlin" })} – `
             + `${new Date(connectionData.arrival).toLocaleString("de-DE", { timeZone: "Europe/Berlin" })}`;
-        const choice = prompt(`${description}\n\nAntragsgrund: 1 = Verspätung, 2 = Nichtantritt, 3 = Abbruch`);
+        const applicant = `${config.vorname.trim()} ${[...config.nachname.trim()][0]}`;
+        const choice = prompt(`${description}\n\nAntragsteller: ${applicant}\n\nAntragsgrund: 1 = Verspätung, 2 = Nichtantritt, 3 = Abbruch`);
         if (choice === null) return null;
         const antrag = {
             fahrtrichtung: "HINFAHRT",
@@ -223,7 +394,7 @@
         return antrag;
     }
 
-    async function logToSheet(ids, departure) {
+    async function logToSheet(ids, departure, config) {
         if (!config.sheetLogging?.url) return "Sheets-Protokollierung deaktiviert.";
         const url = new URL(config.sheetLogging.url);
         if (url.protocol !== "https:" || url.username || url.password) {
@@ -278,6 +449,14 @@
     }
 
     GM_registerMenuCommand("Sheets-Testeintrag schreiben", async () => {
+        let config;
+        try {
+            config = await getConfig();
+        } catch (error) {
+            report(error);
+            return;
+        }
+        if (!config) return;
         if (!config.sheetLogging?.url) {
             report(new Error("Bitte zuerst die Sheets-URL konfigurieren."));
             return;
@@ -294,7 +473,7 @@
         }
         const id = `TEST-${crypto.randomUUID()}`;
         try {
-            await logToSheet([id], departure.toISOString());
+            await logToSheet([id], departure.toISOString(), config);
             alert(`Auto-FGR: Sheets-Testeintrag geschrieben.\nID: ${id}\nDer Eintrag kann im Sheet gelöscht werden.`);
         } catch (error) {
             console.error("[Auto-FGR] Sheets-Test fehlgeschlagen:", error);
@@ -311,9 +490,11 @@
             if (completed.has(shared.hinfahrtRecon)) {
                 throw new Error("Für diese Verbindung wurde in diesem Tab bereits ein Antrag abgeschickt.");
             }
+            const config = await getConfig();
+            if (!config) return;
             const details = await connection(shared);
-            const number = checkedConfig(details.departure);
-            const claim = claimFor(details);
+            const number = checkedConfig(details.departure, config);
+            const claim = claimFor(details, config);
             if (!claim) return;
             const authorization = `Bearer ${token()}`;
             const headers = {
@@ -355,7 +536,7 @@
             }
             const confirmation = `Auto-FGR: Eingereicht. Antrags-ID: ${result.validAntragIds.join(", ")}`;
             try {
-                const sheetStatus = await logToSheet(result.validAntragIds, details.departure);
+                const sheetStatus = await logToSheet(result.validAntragIds, details.departure, config);
                 alert(`${confirmation}\n${sheetStatus}`);
             } catch (error) {
                 console.error("[Auto-FGR] Sheets-Protokollierung fehlgeschlagen:", error);
