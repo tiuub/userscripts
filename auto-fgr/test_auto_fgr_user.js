@@ -53,15 +53,18 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         visit(overlay);
         const reply = dialogs.shift();
         if (!reply) throw new Error("Unexpected configuration dialog");
+        const form = elements.find(element => element.tag === "form");
+        assert.equal(form.autocomplete, "on");
         const passwords = elements.filter(element => element.tag === "input");
-        assert.ok(passwords.every(input => input.type === "password"));
+        assert.ok(passwords.every(input => input.type === "password" && input.name
+            && ["current-password", "new-password"].includes(input.autocomplete)));
         queueMicrotask(() => {
             if (reply.cancel) elements.find(element => element.textContent === "Abbrechen").listeners.click();
             else {
                 const editor = elements.find(element => element.tag === "textarea");
                 if (editor && reply.config) editor.value = JSON.stringify(reply.config);
                 passwords.forEach(input => { input.value = reply.password; });
-                elements.find(element => element.textContent === "OK").listeners.click();
+                form.listeners.submit({ preventDefault() {} });
             }
         });
         return overlay;

@@ -36,14 +36,19 @@ function setupBridge(context, page, { storage = {}, dialogReplies = [] } = {}) {
         const elements = [];
         const visit = node => { elements.push(node); node.children?.forEach(visit); };
         visit(element);
+        const form = elements.find(node => node.tagName === "form");
+        const passwordFields = elements.filter(node => node.tagName === "input");
+        assert.equal(form.autocomplete, "on");
+        assert.ok(passwordFields.every(node => node.type === "password" && node.name
+            && ["current-password", "new-password"].includes(node.autocomplete)));
         queueMicrotask(() => {
             if (reply.cancel) elements.find(node => node.textContent === "Abbrechen").listeners.click();
             else {
                 const editor = elements.find(node => node.tagName === "textarea");
                 if (editor && reply.config) editor.value = JSON.stringify(reply.config);
-                elements.filter(node => node.tagName === "input")
+                passwordFields
                     .forEach((input, index) => { input.value = index ? (reply.confirmation || reply.password) : reply.password; });
-                elements.find(node => node.textContent === "OK").listeners.click();
+                form.listeners.submit({ preventDefault() {} });
             }
         });
         return element;
