@@ -4,7 +4,10 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 
-const source = fs.readFileSync("auto-fgr.user.js", "utf8");
+const scriptPath = require.resolve("./auto-fgr.user.js");
+const encryptionPath = require.resolve("../config-encryption/config-encryption.js");
+const source = fs.readFileSync(scriptPath, "utf8");
+const encryptionSource = fs.readFileSync(encryptionPath, "utf8");
 const config = {
     geburtsdatum: "1990-01-01T00:00:00Z",
     anrede: "HR", vorname: "Max", nachname: "Muster", email: "max@example.test",
@@ -119,7 +122,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         clearTimeout,
         location: { origin: "https://www.bahn.de", href: "https://www.bahn.de/buchung/fahrplan/suche" },
         document: {
-            baseURI: "https://www.bahn.de/web/", body, documentElement: {},
+            baseURI: "https://www.bahn.de/web/", body, documentElement: { appendChild: overlay => body.appendChild(overlay) },
             createElement: tag => new Element(tag),
             querySelector: selector => {
                 assert.equal(selector, "dialog[open] .ReiseTeilenModal button.test-dialog-close-btn");
@@ -138,6 +141,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
     sandbox.window = sandbox;
     const code = source.replace(/const legacyConfig = \{[\s\S]*?\n    \};/,
         `const legacyConfig = ${JSON.stringify({ ...config, sheetLogging })};`);
+    vm.runInNewContext(encryptionSource, sandbox);
     vm.runInNewContext(code, sandbox);
     const shared = JSON.stringify({ hinfahrtRecon: "recon-data", hinfahrtDatum: "2026-12-12T05:17:00.000Z" });
     const wait = () => new Promise(resolve => setTimeout(resolve, 20));
@@ -380,7 +384,7 @@ test("vault encrypts configuration, unlocks per tab, and expires after 30 minute
         storage, clock, answers: ["2026-12-12", "2026-12-12", "2026-12-12"],
         dialogs: [{ password: "a secure passphrase", config: secretConfig }, { password: "a secure passphrase" }],
     });
-    await h.menu["Konfiguration verschlüsselt speichern"]();
+    await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     assert.ok(storage.autoFgrEncryptedConfig);
     assert.doesNotMatch(JSON.stringify(storage), /secret-key|Muster|DE893704/);
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -406,11 +410,11 @@ test("vault rejects corrupted ciphertext and preserves the encrypted data", asyn
         storage, dialogs: [{ password: "a secure passphrase",
             config: { ...config, sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "secret-key" } } }],
     });
-    await h.menu["Konfiguration verschlüsselt speichern"]();
+    await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     storage.autoFgrEncryptedConfig.data[0] ^= 1;
     const copy = JSON.stringify(storage);
     const freshTab = harness({ storage, dialogs: [{ password: "a secure passphrase" }] });
-    await freshTab.menu["Konfiguration verschlüsselt speichern"]();
+    await freshTab.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     assert.equal(JSON.stringify(storage), copy);
     assert.match(freshTab.alerts[0], /Passwort falsch oder Daten beschädigt/);
 });
@@ -422,7 +426,7 @@ test("claims use the unlocked vault rather than the plaintext fallback", async (
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "vault-key" },
     };
     const setup = harness({ storage, dialogs: [{ password: "a secure passphrase", config: vaultConfig }] });
-    await setup.menu["Konfiguration verschlüsselt speichern"]();
+    await setup.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     const h = harness({
         storage, dialogs: [{ password: "a secure passphrase" }],
         answers: ["2026-12-12", "2"],
@@ -444,9 +448,9 @@ test("editing the vault keeps the password and saves the updated configuration",
     const h = harness({
         storage, dialogs: [{ password: "a secure passphrase", config: first }, { config: updated }],
     });
-    await h.menu["Konfiguration verschlüsselt speichern"]();
+    await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     const firstIv = storage.autoFgrEncryptedConfig.iv;
-    await h.menu["Konfiguration verschlüsselt speichern"]();
+    await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     assert.notDeepEqual(storage.autoFgrEncryptedConfig.iv, firstIv);
     const freshTab = harness({ storage, answers: ["2026-12-12"], dialogs: [{ password: "a secure passphrase" }] });
     await freshTab.menu["Sheets-Testeintrag schreiben"]();
