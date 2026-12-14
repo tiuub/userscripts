@@ -1,8 +1,13 @@
 // ==UserScript==
-// @name         Auto-FGR BahnCard 100
+// @name         Auto-FGR bahn.de
 // @namespace    https://github.com/tiuub/auto-fgr
-// @version      0.2.1
+// @author       tiuub
+// @version      0.2.2
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
+// @homepageURL  https://github.com/tiuub/userscripts
+// @supportURL   https://github.com/tiuub/userscripts/issues
+// @updateURL    https://raw.githubusercontent.com/tiuub/userscripts/main/auto-fgr.user.js
+// @downloadURL  https://raw.githubusercontent.com/tiuub/userscripts/main/auto-fgr.user.js
 // @match        https://www.bahn.de/*
 // @match        https://int.bahn.de/*
 // @run-at       document-start
