@@ -552,6 +552,23 @@
         Promise.resolve().then(() => processShare(body)).catch(report);
     }
 
+    function closeShareDialog() {
+        const observer = new MutationObserver(closeIfOpen);
+        const timer = setTimeout(() => {
+            observer.disconnect();
+            console.warn("[Auto-FGR] Teilen-Dialog wurde nicht gefunden.");
+        }, 5000);
+        function closeIfOpen() {
+            const button = document.querySelector("dialog[open] .ReiseTeilenModal button.test-dialog-close-btn");
+            if (!button) return;
+            observer.disconnect();
+            clearTimeout(timer);
+            button.click();
+        }
+        observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["open"] });
+        closeIfOpen();
+    }
+
     pageWindow.fetch = function (input, init) {
         const method = init?.method || (input instanceof pageWindow.Request ? input.method : "GET");
         const url = input instanceof pageWindow.Request ? input.url : input;
@@ -562,10 +579,13 @@
                 : Promise.resolve({ value: null });
         const result = originalFetch.apply(this, arguments);
         result.then(response => {
-            if (response.status === 201) body.then(result => {
-                if (result.error) report(result.error);
-                else handleShare(result.value);
-            }).catch(report);
+            if (response.status === 201) {
+                closeShareDialog();
+                body.then(result => {
+                    if (result.error) report(result.error);
+                    else handleShare(result.value);
+                }).catch(report);
+            }
         }, () => {});
         return result;
     };
@@ -577,7 +597,10 @@
     pageWindow.XMLHttpRequest.prototype.send = function (body) {
         if (requests.get(this)) {
             this.addEventListener("load", () => {
-                if (this.status === 201) handleShare(body);
+                if (this.status === 201) {
+                    closeShareDialog();
+                    handleShare(body);
+                }
             }, { once: true });
         }
         return xhrSend.apply(this, arguments);
