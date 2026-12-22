@@ -2,7 +2,7 @@
 // @name         Bahn: historische Zugfinder-Daten
 // @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
-// @version      1.2.6
+// @version      1.2.7
 // @description  Ergänzt fehlende historische Echtzeitdaten in der Verbindungssuche.
 // @require      https://raw.githubusercontent.com/tiuub/userscripts/main/config-encryption/config-encryption.js
 // @homepageURL  https://github.com/tiuub/userscripts
@@ -10,6 +10,7 @@
 // @updateURL    https://raw.githubusercontent.com/tiuub/userscripts/main/bahn-zugfinder-realtime/bahn-zugfinder-realtime.user.js
 // @downloadURL  https://raw.githubusercontent.com/tiuub/userscripts/main/bahn-zugfinder-realtime/bahn-zugfinder-realtime.user.js
 // @match        https://www.bahn.de/*
+// @match        https://int.bahn.de/*
 // @run-at       document-start
 // @sandbox      DOM
 // @noframes
@@ -119,10 +120,28 @@
         const months = { jan: 1, januar: 1, feb: 2, februar: 2, mär: 3, märz: 3, mar: 3,
             apr: 4, april: 4, mai: 5, jun: 6, juni: 6, jul: 7, juli: 7,
             aug: 8, august: 8, sep: 9, september: 9, okt: 10, oktober: 10,
-            nov: 11, november: 11, dez: 12, dezember: 12 };
-        const match = normalize(text).toLowerCase().match(/(\d{1,2})\.\s*([a-zä]{3,9})\.?\s*(\d{4})/);
-        if (!match || !months[match[2]]) return null;
-        return `${match[3]}-${String(months[match[2]]).padStart(2, "0")}-${match[1].padStart(2, "0")}`;
+            nov: 11, november: 11, dez: 12, dezember: 12,
+            dec: 12, sept: 9,
+            january: 1, february: 2, march: 3, april: 4, may: 5, june: 6,
+            july: 7, august: 8, september: 9, october: 10, november: 11, december: 12 };
+        const normalized = normalize(text).toLowerCase();
+        let match = normalized.match(/(\d{1,2})(?:st|nd|rd|th)?\.?\s*([a-zäöü]+)\.?[,]?\s*(\d{4})/);
+        if (match) {
+            const month = months[match[2].replace(/\.$/, "")];
+            if (month && Number(match[1]) >= 1 && Number(match[1]) <= 31) {
+                return `${match[3]}-${String(month).padStart(2, "0")}-${match[1].padStart(2, "0")}`;
+            }
+        }
+        match = normalized.match(/([a-zäöü]+)\s+(\d{1,2})(?:st|nd|rd|th)?[,]?\s*(\d{4})/);
+        if (match) {
+            const month = months[match[1].replace(/\.$/, "")];
+            if (month && Number(match[2]) >= 1 && Number(match[2]) <= 31) {
+                return `${match[3]}-${String(month).padStart(2, "0")}-${match[2].padStart(2, "0")}`;
+            }
+        }
+        const iso = normalized.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+        if (iso) return `${iso[1]}-${iso[2].padStart(2, "0")}-${iso[3].padStart(2, "0")}`;
+        return null;
     }
 
     function currentBerlinMinute() {

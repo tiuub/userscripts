@@ -110,6 +110,10 @@ test("matches the Bahn list to the selected date, stations, times and trains", (
     };
     const key = routeKey({ verbindungsAbschnitte: [section, second] });
     assert.equal(boardDate("Do. 10. Dez. 2026"), "2026-12-10");
+    assert.equal(boardDate("Thu, Dec 10, 2026"), "2026-12-10");
+    assert.equal(boardDate("Thursday, December 10, 2026"), "2026-12-10");
+    assert.equal(boardDate("Tue, 22 Dec 2026"), "2026-12-22");
+    assert.equal(boardDate("2026-12-10"), "2026-12-10");
     assert.equal(key, connectionKey("2026-12-10", "Leipzig Hbf", "Bamberg", "16:49", "18:16", ["ICE 693", "ICE 801"]));
     assert.notEqual(key, connectionKey("2026-12-09", "Leipzig Hbf", "Bamberg", "16:49", "18:16", ["ICE 693", "ICE 801"]));
     const utc = { ...section, abfahrt: { sollzeit: "2026-12-10T15:49:00Z" } };
