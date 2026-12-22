@@ -2,7 +2,7 @@
 // @name         Auto-FGR bahn.de
 // @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
-// @version      0.2.3
+// @version      0.2.4
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
 // @require      https://raw.githubusercontent.com/tiuub/userscripts/main/config-encryption/config-encryption.js
 // @homepageURL  https://github.com/tiuub/userscripts
@@ -304,6 +304,32 @@
         return "Im Google Sheet protokolliert.";
     }
 
+    async function pingSheet(config) {
+        if (!config.sheetLogging?.url) return "";
+        const url = new URL(config.sheetLogging.url);
+        if (url.protocol !== "https:" || url.username || url.password) {
+            throw new Error("Für den Sheets-Endpunkt bitte eine HTTPS-URL ohne Zugangsdaten verwenden.");
+        }
+        return new Promise(resolve => {
+            let settled = false;
+            const finish = result => {
+                if (settled) return;
+                settled = true;
+                resolve(result);
+            };
+            GM_xmlhttpRequest({
+                method: "HEAD",
+                url: url.origin,
+                anonymous: true,
+                timeout: 5000,
+                onload: () => finish(""),
+                onerror: () => finish("Netzwerkfehler"),
+                ontimeout: () => finish("Zeitüberschreitung nach 5 Sekunden"),
+                onabort: () => finish("Anfrage abgebrochen"),
+            });
+        });
+    }
+
     GM_registerMenuCommand("Sheets-Testeintrag schreiben", async () => {
         let config;
         try {
@@ -348,6 +374,12 @@
             }
             const config = await configVault.getConfig();
             if (!config) return;
+            const pingProblem = await pingSheet(config);
+            if (pingProblem) {
+                const host = new URL(config.sheetLogging.url).hostname;
+                if (!confirm(`Der Sheets-Server (${host}) ist nicht erreichbar (${pingProblem}).\n\n`
+                    + "Möchtest du trotzdem mit dem Einreichen des Bahn-Antrags fortfahren?")) return;
+            }
             const details = await connection(shared);
             const number = checkedConfig(details.departure, config);
             const claim = claimFor(details, config);

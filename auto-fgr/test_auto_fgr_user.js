@@ -19,12 +19,14 @@ const config = {
 function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2026-12-12T09:12:00",
     tokenValid = true, submitError = false, responseBody = { validAntragIds: ["test-id"] },
     sheetLogging = { url: "", apiKey: "" }, sheetStatus = 200, sheetResult = { status: "ok" },
-    sheetFailure = "", scriptHandler = "Tampermonkey", managerVersion = "5.4.0",
+    sheetFailure = "", pingFailure = "", pingStatus = 200, continueOnPingFailure = true,
+    scriptHandler = "Tampermonkey", managerVersion = "5.4.0",
     storage = {}, dialogs = [], clock = { now: Date.now() }, shareStatus = 201, shareDialogOpen = false } = {}) {
     const calls = [];
     const alerts = [];
     const errors = [];
     const prompts = [];
+    const confirmations = [];
     const timeouts = [];
     let aborts = 0;
     const menu = {};
@@ -109,7 +111,12 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         GM_xmlhttpRequest: options => {
             calls.push(options);
             queueMicrotask(() => {
-                if (sheetFailure === "network") options.onerror();
+                if (options.method === "HEAD") {
+                    if (pingFailure === "network") options.onerror();
+                    else if (pingFailure === "timeout") options.ontimeout();
+                    else if (pingFailure === "abort") options.onabort();
+                    else options.onload({ status: pingStatus, responseText: "" });
+                } else if (sheetFailure === "network") options.onerror();
                 else if (sheetFailure === "timeout") options.ontimeout();
                 else if (sheetFailure !== "hang") options.onload({ status: sheetStatus, responseText: JSON.stringify(sheetResult) });
             });
@@ -137,6 +144,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         }) },
         alert: message => alerts.push(message),
         prompt: message => { prompts.push(message); return answers.shift(); },
+        confirm: message => { confirmations.push(message); return continueOnPingFailure; },
         console: { error: (...args) => errors.push(args), warn: (...args) => errors.push(args) },
     };
     browser.window = browser;
@@ -153,7 +161,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         await wait();
     };
     return {
-        browser, calls, alerts, errors, prompts, timeouts, menu, shared, wait, share, getAborts: () => aborts,
+        browser, calls, alerts, errors, prompts, confirmations, timeouts, menu, shared, wait, share, getAborts: () => aborts,
         openShareDialog: () => {
             shareDialogOpen = true;
             observers.filter(observer => observer.connected).forEach(observer => observer.callback());
@@ -258,6 +266,53 @@ test("only confirmed claim IDs and the departure are sent to the configured shee
     assert.equal(sheetCalls[0].anonymous, true);
     assert.equal(sheetCalls[0].redirect, "error");
     assert.match(h.alerts[0], /Im Google Sheet/);
+});
+
+test("sharing pings the configured Sheets host before loading the connection", async () => {
+    const h = harness({
+        answers: ["2"],
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "sheet-key" },
+        pingStatus: 503,
+    });
+    await h.share();
+    const ping = h.calls.find(call => call.method === "HEAD");
+    assert.ok(ping);
+    assert.equal(new URL(ping.url).origin, "https://auto-fgr.example.test");
+    assert.equal(ping.timeout, 5000);
+    assert.equal(ping.anonymous, true);
+    assert.equal(ping.headers, undefined);
+    assert.ok(h.calls.indexOf(ping) < h.calls.findIndex(call => call.url.endsWith("/angebote/recon")));
+    assert.equal(h.confirmations.length, 0);
+});
+
+test("an unreachable Sheets host asks before continuing the Bahn submission", async () => {
+    for (const pingFailure of ["network", "timeout", "abort"]) {
+        const h = harness({
+            answers: ["2"],
+            sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+            pingFailure,
+            continueOnPingFailure: false,
+        });
+        await h.share();
+        assert.match(h.confirmations[0], /auto-fgr\.example\.test.*nicht erreichbar/);
+        assert.equal(h.calls.some(call => call.url.endsWith("/angebote/recon")), false);
+        assert.equal(h.prompts.length, 0);
+        assert.equal(h.calls.some(call => call.url.endsWith("/einreichung")), false);
+        assert.equal(h.alerts.length, 0);
+    }
+});
+
+test("the user can continue after an unreachable Sheets host", async () => {
+    const h = harness({
+        answers: ["2"],
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+        pingFailure: "network",
+        continueOnPingFailure: true,
+    });
+    await h.share();
+    assert.equal(h.confirmations.length, 1);
+    assert.equal(h.calls.some(call => call.url.endsWith("/einreichung")), true);
+    assert.match(h.alerts[0], /Eingereicht/);
 });
 
 test("sheet logging without an API key supports servers with authentication disabled", async () => {
