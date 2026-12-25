@@ -2,7 +2,7 @@
 // @name         Auto-FGR bahn.de
 // @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
-// @version      0.2.4
+// @version      0.2.5
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
 // @require      https://raw.githubusercontent.com/tiuub/userscripts/main/config-encryption/config-encryption.js
 // @homepageURL  https://github.com/tiuub/userscripts
@@ -252,14 +252,20 @@
 
     async function logToSheet(ids, departure, config) {
         if (!config.sheetLogging?.url) return "Sheets-Protokollierung deaktiviert.";
-        const url = new URL(config.sheetLogging.url);
+        let url;
+        try {
+            url = new URL(config.sheetLogging.url);
+        } catch {
+            throw new Error("Die konfigurierte Sheets-URL ist ungültig.");
+        }
         if (url.protocol !== "https:" || url.username || url.password) {
             throw new Error("Für den Sheets-Endpunkt bitte eine HTTPS-URL ohne Zugangsdaten verwenden.");
         }
         const version = /^(\d+)\.(\d+)(?:\.|$)/.exec(GM_info.version || "");
         if (GM_info.scriptHandler !== "Tampermonkey" || !version
             || Number(version[1]) < 5 || (Number(version[1]) === 5 && Number(version[2]) < 4)) {
-            throw new Error("Für Sheets wird Tampermonkey ab Version 5.4 benötigt (Weiterleitungsschutz).");
+            throw new Error(`Für Sheets wird Tampermonkey ab Version 5.4 benötigt (Weiterleitungsschutz). `
+                + `Erkannt: ${GM_info.scriptHandler || "unbekannt"}, Version ${GM_info.version || "unbekannt"}.`);
         }
         for (const id of ids) {
             const response = await new Promise((resolve, reject) => {
@@ -284,7 +290,8 @@
                         },
                         data: JSON.stringify({ antrag_id: id, abfahrtszeitGeplant: departure }),
                         onload: finish(resolve),
-                        onerror: finish(() => reject(new Error("Sheets-Netzwerkfehler oder Weiterleitung blockiert."))),
+                        onerror: finish(response => reject(new Error("Sheets-Netzwerkfehler oder Weiterleitung blockiert"
+                            + (response?.status > 0 ? ` (HTTP ${response.status})` : "") + "."))),
                         ontimeout: finish(() => reject(new Error("Sheets-Zeitüberschreitung."))),
                         onabort: finish(() => reject(new Error("Sheets-Anfrage abgebrochen."))),
                     });
@@ -296,7 +303,12 @@
             if (response.status < 200 || response.status >= 300) {
                 throw new Error(`Sheets-Endpunkt meldet HTTP ${response.status}.`);
             }
-            const result = JSON.parse(response.responseText);
+            let result;
+            try {
+                result = JSON.parse(response.responseText);
+            } catch {
+                throw new Error("Der Sheets-Endpunkt hat keine gültige JSON-Antwort gesendet.");
+            }
             if (!result || !["ok", "duplicate"].includes(result.status)) {
                 throw new Error("Der Sheets-Endpunkt hat das Schreiben nicht bestätigt.");
             }
@@ -353,14 +365,19 @@
             report(new Error("Bitte ein gültiges Datum im Format JJJJ-MM-TT eingeben."));
             return;
         }
-        const id = `TEST-${crypto.randomUUID()}`;
+        let id;
         try {
+            id = `TEST-${crypto.randomUUID()}`;
             await logToSheet([id], departure.toISOString(), config);
             alert(`Auto-FGR: Sheets-Testeintrag geschrieben.\nID: ${id}\nDer Eintrag kann im Sheet gelöscht werden.`);
         } catch (error) {
             console.error("[Auto-FGR] Sheets-Test fehlgeschlagen:", error);
-            alert(`Auto-FGR: Sheets-Test nicht bestätigt: ${error.message}\n`
-                + `Bitte im Sheet nach ${id} suchen; der Eintrag könnte trotzdem angelegt worden sein.`);
+            if (!id) {
+                alert(`Auto-FGR: Test-ID konnte nicht erzeugt werden: ${error.message}\nEs wurde kein Testeintrag gesendet.`);
+            } else {
+                alert(`Auto-FGR: Sheets-Test nicht bestätigt: ${error.message}\n`
+                    + `Bitte im Sheet nach ${id} suchen; der Eintrag könnte trotzdem angelegt worden sein.`);
+            }
         }
     });
 

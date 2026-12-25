@@ -18,10 +18,11 @@ const config = {
 
 function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2026-12-12T09:12:00",
     tokenValid = true, submitError = false, responseBody = { validAntragIds: ["test-id"] },
-    sheetLogging = { url: "", apiKey: "" }, sheetStatus = 200, sheetResult = { status: "ok" },
+    sheetLogging = { url: "", apiKey: "" }, sheetStatus = 200, sheetResult = { status: "ok" }, sheetRawResponse,
     sheetFailure = "", pingFailure = "", pingStatus = 200, continueOnPingFailure = true,
     scriptHandler = "Tampermonkey", managerVersion = "5.4.0",
-    storage = {}, dialogs = [], clock = { now: Date.now() }, shareStatus = 201, shareDialogOpen = false } = {}) {
+    noRandomUUID = false, storage = {}, dialogs = [], clock = { now: Date.now() },
+    shareStatus = 201, shareDialogOpen = false } = {}) {
     const calls = [];
     const alerts = [];
     const errors = [];
@@ -103,7 +104,9 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         addEventListener(name, callback) { this.listener = callback; }
     }
     const browser = {
-        fetch, XMLHttpRequest: XHR, Request, URL, Intl, Date: FakeDate, crypto: webcrypto, TextEncoder, TextDecoder, MutationObserver,
+        fetch, XMLHttpRequest: XHR, Request, URL, Intl, Date: FakeDate,
+        crypto: noRandomUUID ? { subtle: webcrypto.subtle, getRandomValues: webcrypto.getRandomValues.bind(webcrypto) } : webcrypto,
+        TextEncoder, TextDecoder, MutationObserver,
         GM_info: { scriptHandler, version: managerVersion },
         GM_getValue: (key, fallback) => Object.hasOwn(storage, key) ? storage[key] : fallback,
         GM_setValue: (key, value) => { storage[key] = value; },
@@ -116,9 +119,11 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
                     else if (pingFailure === "timeout") options.ontimeout();
                     else if (pingFailure === "abort") options.onabort();
                     else options.onload({ status: pingStatus, responseText: "" });
-                } else if (sheetFailure === "network") options.onerror();
+                } else if (sheetFailure === "network") options.onerror({ status: sheetStatus });
                 else if (sheetFailure === "timeout") options.ontimeout();
-                else if (sheetFailure !== "hang") options.onload({ status: sheetStatus, responseText: JSON.stringify(sheetResult) });
+                else if (sheetFailure !== "hang") options.onload({
+                    status: sheetStatus, responseText: sheetRawResponse === undefined ? JSON.stringify(sheetResult) : sheetRawResponse,
+                });
             });
             return { abort() { aborts++; options.onabort(); } };
         },
@@ -395,6 +400,29 @@ test("the Sheets menu reports an unconfirmed test entry and its ID on failure", 
     assert.ok(h.alerts[0].includes(id));
 });
 
+test("the Sheets menu reports a test ID failure without sending a request", async () => {
+    const h = harness({
+        noRandomUUID: true, answers: ["2026-12-12"],
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+    });
+    await h.menu["Sheets-Testeintrag schreiben"]();
+    assert.equal(h.calls.length, 0);
+    assert.match(h.alerts[0], /Test-ID konnte nicht erzeugt werden/);
+    assert.match(h.alerts[0], /kein Testeintrag gesendet/);
+});
+
+test("the Sheets menu explains invalid URLs and non-JSON responses", async () => {
+    for (const [options, expected] of [
+        [{ sheetLogging: { url: "not-a-url" } }, /Sheets-URL ist ungültig/],
+        [{ sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" }, sheetRawResponse: "<html>" },
+            /keine gültige JSON-Antwort/],
+    ]) {
+        const h = harness({ ...options, answers: ["2026-12-12"] });
+        await h.menu["Sheets-Testeintrag schreiben"]();
+        assert.match(h.alerts[0], expected);
+    }
+});
+
 test("Sheets rejects unsupported script managers before sending the API key", async () => {
     for (const options of [
         { scriptHandler: "Violentmonkey" },
@@ -408,19 +436,30 @@ test("Sheets rejects unsupported script managers before sending the API key", as
         await h.menu["Sheets-Testeintrag schreiben"]();
         assert.equal(h.calls.length, 0);
         assert.match(h.alerts[0], /Tampermonkey ab Version 5\.4/);
+        assert.ok(h.alerts[0].includes(options.scriptHandler || "Tampermonkey"));
+        assert.ok(h.alerts[0].includes(options.managerVersion === undefined ? "5.4.0" : options.managerVersion || "unbekannt"));
     }
 });
 
 test("Sheets reports network and timeout errors without retrying", async () => {
     for (const sheetFailure of ["network", "timeout"]) {
         const h = harness({
-            sheetFailure, answers: ["2026-12-12"],
+            sheetFailure, sheetStatus: 0, answers: ["2026-12-12"],
             sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
         });
         await h.menu["Sheets-Testeintrag schreiben"]();
         assert.equal(h.calls.length, 1);
         assert.match(h.alerts[0], sheetFailure === "timeout" ? /Zeitüberschreitung/ : /Netzwerkfehler/);
     }
+});
+
+test("Sheets includes an available HTTP status in network errors", async () => {
+    const h = harness({
+        sheetFailure: "network", sheetStatus: 302, answers: ["2026-12-12"],
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+    });
+    await h.menu["Sheets-Testeintrag schreiben"]();
+    assert.match(h.alerts[0], /Netzwerkfehler oder Weiterleitung blockiert \(HTTP 302\)/);
 });
 
 test("the 20-second deadline aborts a pending Sheets request", async () => {
