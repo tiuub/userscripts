@@ -20,6 +20,7 @@ function harness({ answers = [], dateAnswers = [], departure = "2026-12-12T06:17
     tokenValid = true, submitError = false, responseBody = { validAntragIds: ["test-id"] },
     sheetLogging = { url: "", apiKey: "" }, sheetStatus = 200, sheetResult = { status: "ok" }, sheetRawResponse,
     sheetFailure = "", pingFailure = "", pingStatus = 200, continueOnPingFailure = true,
+    diagnosticResults = {}, diagnosticHang = false,
     scriptHandler = "Tampermonkey", managerVersion = "5.4.0",
     noRandomUUID = false, storage = {}, dialogs = [], clock = { now: Date.now() },
     shareStatus = 201, shareDialogOpen = false } = {}) {
@@ -115,7 +116,14 @@ function harness({ answers = [], dateAnswers = [], departure = "2026-12-12T06:17
         GM_xmlhttpRequest: options => {
             calls.push(options);
             queueMicrotask(() => {
-                if (options.method === "HEAD") {
+                if (options.method === "HEAD" && options.redirect) {
+                    if (diagnosticHang) return;
+                    const result = diagnosticResults[options.redirect] || { type: "load", status: 200 };
+                    if (result.type === "network") options.onerror({ status: result.status });
+                    else if (result.type === "timeout") options.ontimeout();
+                    else if (result.type === "abort") options.onabort();
+                    else options.onload({ status: result.status });
+                } else if (options.method === "HEAD") {
                     if (pingFailure === "network") options.onerror();
                     else if (pingFailure === "timeout") options.ontimeout();
                     else if (pingFailure === "abort") options.onabort();
@@ -132,6 +140,7 @@ function harness({ answers = [], dateAnswers = [], departure = "2026-12-12T06:17
             if (ms === 5000) { dialogTimeout = callback; return 0; }
             timeouts.push(ms);
             if (ms === 1800000) return 0;
+            if (ms === 10000 && diagnosticHang) { queueMicrotask(callback); return 0; }
             if (sheetFailure === "hang") { queueMicrotask(callback); return; }
             return setTimeout(callback, ms);
         },
@@ -380,6 +389,49 @@ test("the Sheets menu prefills the current Berlin date and writes an identifiabl
     assert.deepEqual(h.timeouts, [20000]);
     assert.match(h.alerts[0], /Testeintrag geschrieben/);
     assert.ok(h.alerts[0].includes(body.antrag_id));
+});
+
+test("Sheets diagnostics compare HEAD requests without credentials, payload, or URL parameters", async () => {
+    const h = harness({
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims?secret=value#fragment", apiKey: "sheet-key" },
+        diagnosticResults: { error: { type: "network", status: 0 }, follow: { type: "load", status: 405 } },
+    });
+    await h.menu["Sheets-Verbindung diagnostizieren"]();
+    assert.equal(h.calls.length, 2);
+    assert.deepEqual(h.calls.map(call => call.redirect), ["error", "follow"]);
+    for (const call of h.calls) {
+        assert.equal(call.method, "HEAD");
+        assert.equal(call.url, "https://auto-fgr.example.test/sheets/claims");
+        assert.equal(call.anonymous, true);
+        assert.equal(call.headers, undefined);
+        assert.equal(call.data, undefined);
+    }
+    assert.match(h.alerts[0], /Ohne Weiterleitung: Netzwerkfehler \(kein HTTP-Status\)/);
+    assert.match(h.alerts[0], /Mit Weiterleitung: HTTP 405/);
+    assert.match(h.alerts[0], /HEAD ohne URL-Parameter kann anders reagieren/);
+    assert.doesNotMatch(h.alerts[0], /sheet-key|secret=value/);
+});
+
+test("Sheets diagnostics stop when cancelled or redirect protection is unavailable", async () => {
+    for (const options of [{ continueOnPingFailure: false }, { managerVersion: "5.3.0" }, { sheetLogging: { url: "" } }]) {
+        const h = harness({
+            sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "sheet-key" },
+            ...options,
+        });
+        await h.menu["Sheets-Verbindung diagnostizieren"]();
+        assert.equal(h.calls.length, 0);
+    }
+});
+
+test("Sheets diagnostics time out and abort both unresponsive requests", async () => {
+    const h = harness({
+        diagnosticHang: true,
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+    });
+    await h.menu["Sheets-Verbindung diagnostizieren"]();
+    assert.equal(h.getAborts(), 2);
+    assert.match(h.alerts[0], /Ohne Weiterleitung: Zeitüberschreitung nach 10 Sekunden/);
+    assert.match(h.alerts[0], /Mit Weiterleitung: Zeitüberschreitung nach 10 Sekunden/);
 });
 
 test("the Sheets menu accepts a manually entered date", async () => {

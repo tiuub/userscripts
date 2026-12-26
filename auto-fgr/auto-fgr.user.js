@@ -2,7 +2,7 @@
 // @name         Auto-FGR bahn.de
 // @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
-// @version      0.2.6
+// @version      0.2.7
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
 // @require      https://raw.githubusercontent.com/tiuub/userscripts/main/config-encryption/config-encryption.js
 // @homepageURL  https://github.com/tiuub/userscripts
@@ -254,8 +254,7 @@
         return antrag;
     }
 
-    async function logToSheet(ids, departure, config) {
-        if (!config.sheetLogging?.url) return "Sheets-Protokollierung deaktiviert.";
+    function sheetUrl(config) {
         let url;
         try {
             url = new URL(config.sheetLogging.url);
@@ -265,12 +264,22 @@
         if (url.protocol !== "https:" || url.username || url.password) {
             throw new Error("Für den Sheets-Endpunkt bitte eine HTTPS-URL ohne Zugangsdaten verwenden.");
         }
+        return url;
+    }
+
+    function checkSheetRedirectSupport() {
         const version = /^(\d+)\.(\d+)(?:\.|$)/.exec(GM_info.version || "");
         if (GM_info.scriptHandler !== "Tampermonkey" || !version
             || Number(version[1]) < 5 || (Number(version[1]) === 5 && Number(version[2]) < 4)) {
             throw new Error(`Für Sheets wird Tampermonkey ab Version 5.4 benötigt (Weiterleitungsschutz). `
                 + `Erkannt: ${GM_info.scriptHandler || "unbekannt"}, Version ${GM_info.version || "unbekannt"}.`);
         }
+    }
+
+    async function logToSheet(ids, departure, config) {
+        if (!config.sheetLogging?.url) return "Sheets-Protokollierung deaktiviert.";
+        const url = sheetUrl(config);
+        checkSheetRedirectSupport();
         for (const id of ids) {
             const response = await new Promise((resolve, reject) => {
                 let request;
@@ -322,10 +331,7 @@
 
     async function pingSheet(config) {
         if (!config.sheetLogging?.url) return "";
-        const url = new URL(config.sheetLogging.url);
-        if (url.protocol !== "https:" || url.username || url.password) {
-            throw new Error("Für den Sheets-Endpunkt bitte eine HTTPS-URL ohne Zugangsdaten verwenden.");
-        }
+        const url = sheetUrl(config);
         return new Promise(resolve => {
             let settled = false;
             const finish = result => {
@@ -345,6 +351,71 @@
             });
         });
     }
+
+    function diagnoseSheetRequest(url, redirect) {
+        return new Promise(resolve => {
+            let request;
+            let settled = false;
+            const finish = result => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(result);
+            };
+            const timer = setTimeout(() => {
+                finish("Zeitüberschreitung nach 10 Sekunden");
+                if (request) {
+                    try {
+                        request.abort();
+                    } catch (error) {
+                        console.error("[Auto-FGR] Diagnose-Abbruch fehlgeschlagen:", error);
+                    }
+                }
+            }, 10000);
+            const status = response => Number.isInteger(response?.status) && response.status > 0
+                ? `HTTP ${response.status}` : "kein HTTP-Status";
+            try {
+                request = GM_xmlhttpRequest({
+                    method: "HEAD",
+                    url: url.href,
+                    anonymous: true,
+                    redirect,
+                    onload: response => finish(status(response)),
+                    onerror: response => finish(`Netzwerkfehler (${status(response)})`),
+                    ontimeout: () => finish("Zeitüberschreitung"),
+                    onabort: () => finish("Anfrage abgebrochen"),
+                });
+            } catch (error) {
+                console.error("[Auto-FGR] Diagnose konnte nicht gestartet werden:", error);
+                finish("Anfrage konnte nicht gestartet werden");
+            }
+        });
+    }
+
+    GM_registerMenuCommand("Sheets-Verbindung diagnostizieren", async () => {
+        try {
+            const config = await configVault.getConfig();
+            if (!config) return;
+            if (!config.sheetLogging?.url) throw new Error("Bitte zuerst die Sheets-URL konfigurieren.");
+            const url = sheetUrl(config);
+            checkSheetRedirectSupport();
+            url.search = "";
+            url.hash = "";
+            if (!confirm("Die Diagnose sendet zwei HEAD-Anfragen ohne API-Key und Antragsdaten. "
+                + "URL-Parameter werden entfernt. Eine Anfrage folgt Weiterleitungen; der URL-Pfad kann dabei "
+                + "an das Weiterleitungsziel gelangen.\n\nDiagnose starten?")) return;
+            const [blocked, followed] = await Promise.all([
+                diagnoseSheetRequest(url, "error"),
+                diagnoseSheetRequest(url, "follow"),
+            ]);
+            alert(`Auto-FGR: Sheets-Diagnose\nOhne Weiterleitung: ${blocked}\n`
+                + `Mit Weiterleitung: ${followed}\n\n`
+                + "HEAD ohne URL-Parameter kann anders reagieren als der POST mit API-Key. "
+                + "Die Ergebnisse belegen keine erfolgreiche oder fehlgeschlagene Schreibanfrage.");
+        } catch (error) {
+            report(error);
+        }
+    });
 
     GM_registerMenuCommand("Sheets-Testeintrag schreiben", async () => {
         let config;
