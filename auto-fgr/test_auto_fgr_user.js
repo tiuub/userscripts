@@ -16,7 +16,7 @@ const config = {
     seasons: [{ from: "2026-01-01", to: "2026-12-31", bahncard_nummer: "7081000000" }],
 };
 
-function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2026-12-12T09:12:00",
+function harness({ answers = [], dateAnswers = [], departure = "2026-12-12T06:17:00", arrival = "2026-12-12T09:12:00",
     tokenValid = true, submitError = false, responseBody = { validAntragIds: ["test-id"] },
     sheetLogging = { url: "", apiKey: "" }, sheetStatus = 200, sheetResult = { status: "ok" }, sheetRawResponse,
     sheetFailure = "", pingFailure = "", pingStatus = 200, continueOnPingFailure = true,
@@ -27,6 +27,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
     const alerts = [];
     const errors = [];
     const prompts = [];
+    const dateDefaults = [];
     const confirmations = [];
     const timeouts = [];
     let aborts = 0;
@@ -148,7 +149,12 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
             accessToken: "test-token", expiresAtClientTimeS: Date.now() / 1000 + (tokenValid ? 300 : -1),
         }) },
         alert: message => alerts.push(message),
-        prompt: message => { prompts.push(message); return answers.shift(); },
+        prompt: (message, defaultValue) => {
+            prompts.push(message);
+            if (defaultValue === undefined) return answers.shift();
+            dateDefaults.push(defaultValue);
+            return dateAnswers.length ? dateAnswers.shift() : defaultValue;
+        },
         confirm: message => { confirmations.push(message); return continueOnPingFailure; },
         console: { error: (...args) => errors.push(args), warn: (...args) => errors.push(args) },
     };
@@ -166,7 +172,7 @@ function harness({ answers = [], departure = "2026-12-12T06:17:00", arrival = "2
         await wait();
     };
     return {
-        browser, calls, alerts, errors, prompts, confirmations, timeouts, menu, shared, wait, share, getAborts: () => aborts,
+        browser, calls, alerts, errors, prompts, dateDefaults, confirmations, timeouts, menu, shared, wait, share, getAborts: () => aborts,
         openShareDialog: () => {
             shareDialogOpen = true;
             observers.filter(observer => observer.connected).forEach(observer => observer.callback());
@@ -358,9 +364,9 @@ test("unconfirmed or cancelled Bahn claims are never logged to Sheets", async ()
     }
 });
 
-test("the Sheets menu writes an identifiable test entry for the selected date", async () => {
+test("the Sheets menu prefills the current Berlin date and writes an identifiable test entry", async () => {
     const h = harness({
-        answers: ["2026-12-12"],
+        clock: { now: Date.parse("2026-12-12T23:30:00Z") },
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "sheet-key" },
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -368,20 +374,30 @@ test("the Sheets menu writes an identifiable test entry for the selected date", 
     const call = h.calls[0];
     const body = JSON.parse(call.data);
     assert.match(body.antrag_id, /^TEST-[0-9a-f-]{36}$/);
-    assert.equal(body.abfahrtszeitGeplant, "2026-12-12T12:00:00.000Z");
+    assert.deepEqual(h.dateDefaults, ["2026-12-13"]);
+    assert.equal(body.abfahrtszeitGeplant, "2026-12-13T12:00:00.000Z");
     assert.equal(call.headers["X-API-Key"], "sheet-key");
     assert.deepEqual(h.timeouts, [20000]);
     assert.match(h.alerts[0], /Testeintrag geschrieben/);
     assert.ok(h.alerts[0].includes(body.antrag_id));
 });
 
+test("the Sheets menu accepts a manually entered date", async () => {
+    const h = harness({
+        dateAnswers: ["2026-02-01"],
+        sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
+    });
+    await h.menu["Sheets-Testeintrag schreiben"]();
+    assert.equal(JSON.parse(h.calls[0].data).abfahrtszeitGeplant, "2026-02-01T12:00:00.000Z");
+});
+
 test("the Sheets menu does not write when disabled, cancelled, or given an invalid date", async () => {
     for (const options of [
         {},
-        { answers: [null], sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" } },
-        { answers: ["2026-02-30"], sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" } },
+        { dateAnswers: [null], sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" } },
+        { dateAnswers: ["2026-02-30"], sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" } },
     ]) {
-        const expectsError = options.answers?.[0] !== null;
+        const expectsError = options.dateAnswers?.[0] !== null;
         const h = harness(options);
         await h.menu["Sheets-Testeintrag schreiben"]();
         assert.equal(h.calls.length, 0);
@@ -391,7 +407,7 @@ test("the Sheets menu does not write when disabled, cancelled, or given an inval
 
 test("the Sheets menu reports an unconfirmed test entry and its ID on failure", async () => {
     const h = harness({
-        answers: ["2026-12-12"], sheetStatus: 502,
+        sheetStatus: 502,
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -402,7 +418,7 @@ test("the Sheets menu reports an unconfirmed test entry and its ID on failure", 
 
 test("the Sheets menu reports a test ID failure without sending a request", async () => {
     const h = harness({
-        noRandomUUID: true, answers: ["2026-12-12"],
+        noRandomUUID: true,
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -417,7 +433,7 @@ test("the Sheets menu explains invalid URLs and non-JSON responses", async () =>
         [{ sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" }, sheetRawResponse: "<html>" },
             /keine gültige JSON-Antwort/],
     ]) {
-        const h = harness({ ...options, answers: ["2026-12-12"] });
+        const h = harness(options);
         await h.menu["Sheets-Testeintrag schreiben"]();
         assert.match(h.alerts[0], expected);
     }
@@ -430,7 +446,7 @@ test("Sheets rejects unsupported script managers before sending the API key", as
         { managerVersion: "" },
     ]) {
         const h = harness({
-            ...options, answers: ["2026-12-12"],
+            ...options,
             sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "sheet-key" },
         });
         await h.menu["Sheets-Testeintrag schreiben"]();
@@ -444,7 +460,7 @@ test("Sheets rejects unsupported script managers before sending the API key", as
 test("Sheets reports network and timeout errors without retrying", async () => {
     for (const sheetFailure of ["network", "timeout"]) {
         const h = harness({
-            sheetFailure, sheetStatus: 0, answers: ["2026-12-12"],
+            sheetFailure, sheetStatus: 0,
             sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
         });
         await h.menu["Sheets-Testeintrag schreiben"]();
@@ -455,7 +471,7 @@ test("Sheets reports network and timeout errors without retrying", async () => {
 
 test("Sheets includes an available HTTP status in network errors", async () => {
     const h = harness({
-        sheetFailure: "network", sheetStatus: 302, answers: ["2026-12-12"],
+        sheetFailure: "network", sheetStatus: 302,
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -464,7 +480,7 @@ test("Sheets includes an available HTTP status in network errors", async () => {
 
 test("the 20-second deadline aborts a pending Sheets request", async () => {
     const h = harness({
-        sheetFailure: "hang", answers: ["2026-12-12"],
+        sheetFailure: "hang",
         sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims" },
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
@@ -478,7 +494,7 @@ test("vault encrypts configuration, unlocks per tab, and expires after 30 minute
     const clock = { now: Date.now() };
     const secretConfig = { ...config, sheetLogging: { url: "https://auto-fgr.example.test/sheets/claims", apiKey: "secret-key" } };
     const h = harness({
-        storage, clock, answers: ["2026-12-12", "2026-12-12", "2026-12-12"],
+        storage, clock,
         dialogs: [{ password: "a secure passphrase", config: secretConfig }, { password: "a secure passphrase" }],
     });
     await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
@@ -492,7 +508,7 @@ test("vault encrypts configuration, unlocks per tab, and expires after 30 minute
     assert.equal(h.calls.length, 3);
     assert.ok(h.calls.every(call => call.headers["X-API-Key"] === "secret-key"));
 
-    const freshTab = harness({ storage, answers: ["2026-12-12"], dialogs: [{ password: "wrong password" }] });
+    const freshTab = harness({ storage, dialogs: [{ password: "wrong password" }] });
     await freshTab.menu["Sheets-Testeintrag schreiben"]();
     assert.equal(freshTab.calls.length, 0);
     assert.match(freshTab.alerts[0], /Passwort falsch oder Daten beschädigt/);
@@ -526,7 +542,7 @@ test("claims use the unlocked vault rather than the plaintext fallback", async (
     await setup.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     const h = harness({
         storage, dialogs: [{ password: "a secure passphrase" }],
-        answers: ["2026-12-12", "2"],
+        answers: ["2"],
     });
     await h.menu["Sheets-Testeintrag schreiben"]();
     await h.share();
@@ -549,7 +565,7 @@ test("editing the vault keeps the password and saves the updated configuration",
     const firstIv = storage.autoFgrEncryptedConfig.iv;
     await h.menu["Auto-FGR: Konfiguration verschlüsselt speichern"]();
     assert.notDeepEqual(storage.autoFgrEncryptedConfig.iv, firstIv);
-    const freshTab = harness({ storage, answers: ["2026-12-12"], dialogs: [{ password: "a secure passphrase" }] });
+    const freshTab = harness({ storage, dialogs: [{ password: "a secure passphrase" }] });
     await freshTab.menu["Sheets-Testeintrag schreiben"]();
     assert.equal(freshTab.calls[0].headers["X-API-Key"], "new-key");
 });

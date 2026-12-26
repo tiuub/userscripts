@@ -2,7 +2,7 @@
 // @name         Auto-FGR bahn.de
 // @namespace    https://github.com/tiuub/userscripts
 // @author       tiuub
-// @version      0.2.5
+// @version      0.2.6
 // @description  Fahrgastrechte-Antrag aus einer geteilten Bahn-Verbindung erstellen
 // @require      https://raw.githubusercontent.com/tiuub/userscripts/main/config-encryption/config-encryption.js
 // @homepageURL  https://github.com/tiuub/userscripts
@@ -119,6 +119,14 @@
         return value.accessToken;
     }
 
+    function berlinDate(value) {
+        const parts = new Intl.DateTimeFormat("en-CA", {
+            timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
+        }).formatToParts(new Date(value));
+        const dateParts = Object.fromEntries(parts.map(part => [part.type, part.value]));
+        return `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+    }
+
     function checkedConfig(departure, config) {
         for (const key of ["geburtsdatum", "anrede", "vorname", "nachname", "email",
             "strasse", "plz", "ort", "land", "kontoinhaber", "iban"]) {
@@ -126,11 +134,7 @@
                 throw new Error(`Bitte ${key} in der Userscript-Konfiguration ausfüllen.`);
             }
         }
-        const parts = new Intl.DateTimeFormat("en-CA", {
-            timeZone: "Europe/Berlin", year: "numeric", month: "2-digit", day: "2-digit",
-        }).formatToParts(new Date(departure));
-        const dateParts = Object.fromEntries(parts.map(part => [part.type, part.value]));
-        const day = `${dateParts.year}-${dateParts.month}-${dateParts.day}`;
+        const day = berlinDate(departure);
         const matching = config.seasons.filter(s => s.from <= day && day <= s.to);
         if (matching.length !== 1 || !/^\d+$/.test(matching[0].bahncard_nummer)
             || !Number.isSafeInteger(Number(matching[0].bahncard_nummer))) {
@@ -356,7 +360,7 @@
             return;
         }
         const input = prompt("Sheets-Test: Es wird ein echter Testeintrag geschrieben.\n"
-            + "Datum für die Ziel-Saison eingeben (JJJJ-MM-TT), oder abbrechen:");
+            + "Datum für die Ziel-Saison eingeben (JJJJ-MM-TT), oder abbrechen:", berlinDate(Date.now()));
         if (input === null) return;
         const date = input.trim();
         const departure = new Date(`${date}T12:00:00Z`);
